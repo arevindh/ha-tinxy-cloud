@@ -364,6 +364,8 @@ class TinxyMQTTClient:
         try:
             if subtopic == "info":
                 self._handle_info(device_id, data)
+            elif subtopic == "sensor":
+                self._handle_sensor(device_id, data)
             elif subtopic is None:
                 self._handle_command_echo(device_id, data)
         except Exception as exc:  # noqa: BLE001
@@ -446,6 +448,8 @@ class TinxyMQTTClient:
                 state_dict["ip"] = data["ip"]
             if "version" in data:
                 state_dict["fw_version"] = data["version"]
+            if "door" in data:
+                state_dict["door"] = str(data["door"]).upper()
 
             try:
                 self._on_state_update(relay_id, state_dict)
@@ -453,3 +457,31 @@ class TinxyMQTTClient:
                 _LOGGER.error(
                     "Tinxy MQTT: error in state-update callback for %s: %s", relay_id, exc
                 )
+
+    def _handle_sensor(self, device_id: str, data: Dict[str, Any]) -> None:
+        """
+        Handle a /{device_id}/sensor message.
+
+        Payload: {"door": "OPENED" | "CLOSED"}
+
+        Normalises "OPENED" -> "OPEN" and stores under the key ``sensor_door``
+        (distinct from the ``door`` field in /info payloads) so the lock entity
+        can tell apart "motor-stopped, door still closed" from "door re-latched".
+        """
+        if "door" not in data:
+            return
+
+        raw = str(data["door"]).upper()
+        # /sensor sends "OPENED"; normalise to "OPEN" to match /info convention
+        door_state = "OPEN" if raw == "OPENED" else raw
+
+        relay_id = f"{device_id}-1"
+        state_dict: Dict[str, Any] = {"sensor_door": door_state}
+
+        _LOGGER.debug("Tinxy MQTT: sensor update for %s: sensor_door=%s", relay_id, door_state)
+        try:
+            self._on_state_update(relay_id, state_dict)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.error(
+                "Tinxy MQTT: error in sensor callback for %s: %s", relay_id, exc
+            )
