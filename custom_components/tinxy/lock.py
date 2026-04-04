@@ -56,7 +56,9 @@ async def async_setup_entry(
         entry: ConfigEntry for this integration.
         async_add_entities: Callback to add entities.
     """
-    apidata, coordinator = hass.data[DOMAIN][entry.entry_id][0], hass.data[DOMAIN][entry.entry_id][1]
+    apidata   = hass.data[DOMAIN][entry.entry_id][0]
+    coordinator = hass.data[DOMAIN][entry.entry_id][1]
+    mqtt_client = hass.data[DOMAIN][entry.entry_id][2]
     await coordinator.async_config_entry_first_refresh()
 
     # Gather lock devices and their status
@@ -80,7 +82,7 @@ async def async_setup_entry(
                 state=merged.get("state"),
                 device=merged.get("device", {})
             )
-            lock_entities.append(TinxyLock(coordinator, apidata, lock_device))
+            lock_entities.append(TinxyLock(coordinator, mqtt_client, lock_device))
 
     async_add_entities(lock_entities)
 
@@ -93,29 +95,58 @@ class TinxyLock(CoordinatorEntity, LockEntity):
     Represents a Tinxy smart lock, providing lock/unlock functionality and state reporting.
     """
 
-    def __init__(self, coordinator: Any, api: Any, device: TinxyLockDevice) -> None:
+    def __init__(self, coordinator: Any, mqtt_client: Any, device: TinxyLockDevice) -> None:
         """
         Initialize the TinxyLock entity.
 
         Args:
-            coordinator: Data update coordinator.
-            api: API object for Tinxy cloud.
-            device: TinxyLockDevice dataclass instance.
+            coordinator:  Data update coordinator.
+            mqtt_client:  TinxyMQTTClient for publishing commands.
+            device:       TinxyLockDevice dataclass instance.
         """
         super().__init__(coordinator, context=device.id)
         self.device = device
         self.coordinator = coordinator
-        self.api = api
+        self._mqtt_client = mqtt_client
+        # Set True when relay fires; cleared when door re-latches.
+        # Distinguishes "latch retracted, door still closed" from "locked".
+        self._motor_fired: bool = False
+        # Set True when /info door:OPEN is seen; used to detect the OPEN→CLOSED
+        # transition in /info as a backup re-latch signal alongside /sensor CLOSED.
+        self._was_open: bool = False
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """
-        Handle updated data from the coordinator.
-        Updates the entity state when coordinator data changes.
+        Maintain state flags from incoming coordinator data.
+
+        Signal sources and what they drive:
+          /info  state:1          → relay active    → _motor_fired = True
+          /info  door:OPEN        → door open       → _was_open = True
+          /info  door:CLOSED      → (after OPEN)    → re-latch: clear both flags
+          /sensor door:CLOSED     → authoritative   → re-latch: clear both flags
         """
-        # Defensive: check for 'door' key
-        door_state = self.coordinator.data[self.device.id].get("door")
-        self._attr_is_open = door_state == LOCK_STATE_OPEN
+        data = self.coordinator.data[self.device.id]
+
+        if bool(data.get("state", False)):
+            self._motor_fired = True
+
+        door = data.get("door")
+        if door == "OPEN":
+            self._was_open = True
+        elif door == "CLOSED" and self._was_open:
+            # /info confirmed the door has physically re-latched
+            self._motor_fired = False
+            self._was_open = False
+
+        # /sensor CLOSED is the authoritative re-latch signal (belt-and-suspenders).
+        # Guard with _was_open so a stale "CLOSED" value persisted in coordinator
+        # data from a previous cycle does not prematurely clear _motor_fired on
+        # the next unlock before the door has been opened again.
+        if data.get("sensor_door") == "CLOSED" and self._was_open:
+            self._motor_fired = False
+            self._was_open = False
+
         self.async_write_ha_state()
 
     @property
@@ -140,28 +171,40 @@ class TinxyLock(CoordinatorEntity, LockEntity):
         return self.device.name
 
     @property
-    def is_locked(self) -> bool:
+    def is_unlocking(self) -> bool:
         """
-        Return True if the lock is locked.
-        Uses 'door' state if available, otherwise falls back to 'state'.
+        Return True while the relay is active (motor running, bolt retracting).
         """
-        data = self.coordinator.data[self.device.id]
-        door_state = data.get("door", data.get("state"))
-        is_locked = door_state != LOCK_STATE_OPEN
-        # Log state for debugging
-        _LOGGER.debug(f"Lock {self.device.id} is_locked check: door_state={door_state}, is_locked={is_locked}")
-        return is_locked
+        return bool(self.coordinator.data[self.device.id].get("state", False))
 
     @property
-    def is_open(self) -> bool:
+    def is_locked(self) -> bool:
         """
-        Return True if the lock is open.
+        Return True only when the latch is engaged:
+          - relay is idle (state False)
+          - motor has not fired since last re-latch (_motor_fired False)
+          - door is not physically open
         """
         data = self.coordinator.data[self.device.id]
-        door_state = data.get("door", data.get("state"))
-        is_open = door_state == LOCK_STATE_OPEN
-        _LOGGER.debug(f"Lock {self.device.id} is_open check: door_state={door_state}, is_open={is_open}")
-        return is_open
+        if bool(data.get("state", False)):
+            return False  # relay active – unlocking in progress
+        if data.get("door") == LOCK_STATE_OPEN:
+            return False  # door is physically open
+        return not self._motor_fired
+
+    @property
+    def is_open(self) -> Optional[bool]:
+        """
+        Return True if the door is physically open.
+
+        Uses the ``door`` field from /info payloads, which arrives ~37 ms
+        before the /sensor confirmation message.  Returns None until the
+        first /info message with a door field is received.
+        """
+        door = self.coordinator.data[self.device.id].get("door")
+        if door is None:
+            return None
+        return door == LOCK_STATE_OPEN
 
     @property
     def available(self) -> bool:
@@ -183,30 +226,24 @@ class TinxyLock(CoordinatorEntity, LockEntity):
 
     async def async_unlock(self, **kwargs: Any) -> None:
         """
-        Unlock the lock asynchronously.
-        Sends unlock command to Tinxy cloud and refreshes coordinator data.
+        Trigger the lock relay (bolt retract) via MQTT.
+        The device will respond with a command-echo setting state=1,
+        followed by /info messages and ultimately a /sensor OPENED event.
         """
-        try:
-            await self.api.set_device_state(
-                self.device.device_id,
-                str(self.device.relay_no),
-                1,  # 1 = unlock
-            )
-            _LOGGER.info(f"Unlock command sent for lock {self.device.id}")
-        except Exception as exc:
-            _LOGGER.error(f"Failed to unlock lock {self.device.id}: {exc}")
+        await self._mqtt_client.async_publish_command(
+            self.device.device_id,
+            self.device.relay_no,
+            "ON",
+        )
+        _LOGGER.debug("Unlock command sent for lock %s", self.device.id)
 
     async def async_lock(self, **kwargs: Any) -> None:
         """
-        Lock the lock asynchronously.
-        Sends lock command to Tinxy cloud and refreshes coordinator data.
+        Re-engage the lock relay via MQTT (for locks that support remote locking).
         """
-        try:
-            await self.api.set_device_state(
-                self.device.device_id,
-                str(self.device.relay_no),
-                0,  # 0 = lock
-            )
-            _LOGGER.info(f"Lock command sent for lock {self.device.id}")
-        except Exception as exc:
-            _LOGGER.error(f"Failed to lock lock {self.device.id}: {exc}")
+        await self._mqtt_client.async_publish_command(
+            self.device.device_id,
+            self.device.relay_no,
+            "OFF",
+        )
+        _LOGGER.debug("Lock command sent for lock %s", self.device.id)
