@@ -261,7 +261,7 @@ class TinxyCloud:
             "name": device["name"],
             "manufacturer": "Tinxy.in",
             "model": device["typeId"]["long_name"],
-            "sw_version": device["firmwareVersion"],
+            "sw_version": str(device["firmwareVersion"]),
         }
 
     def parse_device(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
