@@ -47,7 +47,6 @@ async def async_setup_entry(
     """
     try:
         apidata, coordinator = hass.data[DOMAIN][entry.entry_id][0], hass.data[DOMAIN][entry.entry_id][1]
-        await coordinator.async_config_entry_first_refresh()
 
         all_devices = apidata.list_switches()
         result = coordinator.data

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.components.lock import LockEntity
@@ -57,7 +57,6 @@ async def async_setup_entry(
         async_add_entities: Callback to add entities.
     """
     apidata, coordinator = hass.data[DOMAIN][entry.entry_id][0], hass.data[DOMAIN][entry.entry_id][1]
-    await coordinator.async_config_entry_first_refresh()
 
     # Gather lock devices and their status
     all_devices: List[Dict[str, Any]] = apidata.list_locks()
@@ -107,17 +106,6 @@ class TinxyLock(CoordinatorEntity, LockEntity):
         self.coordinator = coordinator
         self.api = api
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """
-        Handle updated data from the coordinator.
-        Updates the entity state when coordinator data changes.
-        """
-        # Defensive: check for 'door' key
-        door_state = self.coordinator.data[self.device.id].get("door")
-        self._attr_is_open = door_state == LOCK_STATE_OPEN
-        self.async_write_ha_state()
-
     @property
     def unique_id(self) -> str:
         """
@@ -143,36 +131,29 @@ class TinxyLock(CoordinatorEntity, LockEntity):
     def is_locked(self) -> bool:
         """
         Return True if the lock is locked.
-        Uses 'door' state if available, otherwise falls back to 'state'.
+
+        Same rule as tinxylocal: an open door means unlocked, otherwise the
+        relay being on (unlock pulse active) means unlocked. MQTT gives "state"
+        as a bool, so it must not be compared with "OPEN".
         """
         data = self.coordinator.data[self.device.id]
-        door_state = data.get("door", data.get("state"))
-        is_locked = door_state != LOCK_STATE_OPEN
-        # Log state for debugging
-        _LOGGER.debug(f"Lock {self.device.id} is_locked check: door_state={door_state}, is_locked={is_locked}")
-        return is_locked
+        if data.get("door") == LOCK_STATE_OPEN:
+            return False
+        return not data.get("state")
 
     @property
     def is_open(self) -> bool:
         """
-        Return True if the lock is open.
+        Return True if the door is open.
         """
-        data = self.coordinator.data[self.device.id]
-        door_state = data.get("door", data.get("state"))
-        is_open = door_state == LOCK_STATE_OPEN
-        _LOGGER.debug(f"Lock {self.device.id} is_open check: door_state={door_state}, is_open={is_open}")
-        return is_open
+        return self.coordinator.data[self.device.id].get("door") == LOCK_STATE_OPEN
 
     @property
     def available(self) -> bool:
         """
         Return device availability status.
         """
-        status = self.coordinator.data[self.device.id].get("status", 0)
-        available = status == DEVICE_STATUS_ONLINE
-        if not available:
-            _LOGGER.warning(f"Lock {self.device.id} is offline (status={status})")
-        return available
+        return self.coordinator.data[self.device.id].get("status", 0) == DEVICE_STATUS_ONLINE
 
     @property
     def device_info(self) -> Dict[str, Any]:
@@ -192,9 +173,9 @@ class TinxyLock(CoordinatorEntity, LockEntity):
                 str(self.device.relay_no),
                 1,  # 1 = unlock
             )
-            _LOGGER.info(f"Unlock command sent for lock {self.device.id}")
+            _LOGGER.info("Unlock command sent for lock %s", self.device.id)
         except Exception as exc:
-            _LOGGER.error(f"Failed to unlock lock {self.device.id}: {exc}")
+            _LOGGER.error("Failed to unlock lock %s: %s", self.device.id, exc)
 
     async def async_lock(self, **kwargs: Any) -> None:
         """
@@ -207,6 +188,6 @@ class TinxyLock(CoordinatorEntity, LockEntity):
                 str(self.device.relay_no),
                 0,  # 0 = lock
             )
-            _LOGGER.info(f"Lock command sent for lock {self.device.id}")
+            _LOGGER.info("Lock command sent for lock %s", self.device.id)
         except Exception as exc:
-            _LOGGER.error(f"Failed to lock lock {self.device.id}: {exc}")
+            _LOGGER.error("Failed to lock lock %s: %s", self.device.id, exc)
