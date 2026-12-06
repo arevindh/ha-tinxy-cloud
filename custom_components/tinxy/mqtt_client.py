@@ -27,13 +27,13 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Set
 import paho.mqtt.client as mqtt
 
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
 from .tinxycloud import TinxyMQTTCredentials
 
 _LOGGER = logging.getLogger(__name__)
 
 RECONNECT_DELAY  = 5   # seconds - network drop reconnect delay
-MAX_AUTH_RETRIES = 3   # max consecutive credential-refresh attempts
+MAX_AUTH_RETRIES = 3   # consecutive auth failures before backing off
+AUTH_BACKOFF     = 300 # seconds between attempts once credentials keep failing
 CONNECT_TIMEOUT  = 30  # seconds - abort if broker unreachable (firewall DROP)
 KEEPALIVE        = 30  # seconds - paho sends PINGREQ every N seconds;
                        #           on_disconnect fires if PINGRESP is not received
@@ -247,35 +247,45 @@ class TinxyMQTTClient:
                     client.loop_stop()
                     self._paho = None
                     is_auth = conn_rc in _AUTH_CONNECT_CODES
-                    auth_retries += 1
 
+                    if not is_auth:
+                        # Broker-side refusal (e.g. rc=3 server unavailable):
+                        # not a credential problem, just retry.
+                        _LOGGER.warning(
+                            "Tinxy MQTT: broker at %s refused connection "
+                            "(CONNACK rc=%d, server error). Retrying in %ds.",
+                            creds.broker, conn_rc, RECONNECT_DELAY,
+                        )
+                        await asyncio.sleep(RECONNECT_DELAY)
+                        continue
+
+                    auth_retries += 1
                     _LOGGER.warning(
-                        "Tinxy MQTT: broker at %s refused connection "
-                        "(CONNACK rc=%d, %s). Attempt %d/%d.",
-                        creds.broker, conn_rc,
-                        "auth failure" if is_auth else "server error",
-                        auth_retries, MAX_AUTH_RETRIES,
+                        "Tinxy MQTT: broker at %s rejected credentials "
+                        "(CONNACK rc=%d), %d in a row.",
+                        creds.broker, conn_rc, auth_retries,
                     )
 
-                    if auth_retries > MAX_AUTH_RETRIES:
-                        raise ConfigEntryAuthFailed(
-                            f"Tinxy MQTT: broker refused connection after {auth_retries} "
-                            "consecutive auth failures. Please re-authenticate."
+                    # Always try fresh credentials, the password may have rotated.
+                    try:
+                        self._credentials = await self._credentials_fetcher()
+                        _LOGGER.info(
+                            "Tinxy MQTT: credentials refreshed - retrying connection."
+                        )
+                    except Exception as fetch_exc:  # noqa: BLE001
+                        _LOGGER.warning(
+                            "Tinxy MQTT: failed to refresh credentials: %s", fetch_exc
                         )
 
-                    if is_auth:
-                        try:
-                            self._credentials = await self._credentials_fetcher()
-                            _LOGGER.info(
-                                "Tinxy MQTT: credentials refreshed - retrying connection."
-                            )
-                        except Exception as fetch_exc:  # noqa: BLE001
-                            _LOGGER.warning(
-                                "Tinxy MQTT: failed to refresh credentials: %s - "
-                                "retrying in %ds.",
-                                fetch_exc, RECONNECT_DELAY,
-                            )
-                            await asyncio.sleep(RECONNECT_DELAY)
+                    if auth_retries >= MAX_AUTH_RETRIES:
+                        # Keep trying, slowly: giving up would leave every device
+                        # offline until a restart.
+                        _LOGGER.error(
+                            "Tinxy MQTT: %d consecutive auth failures. Check the API "
+                            "key; retrying every %ds.",
+                            auth_retries, AUTH_BACKOFF,
+                        )
+                        await asyncio.sleep(AUTH_BACKOFF)
                     else:
                         await asyncio.sleep(RECONNECT_DELAY)
                     continue
@@ -446,6 +456,8 @@ class TinxyMQTTClient:
                 state_dict["ip"] = data["ip"]
             if "version" in data:
                 state_dict["fw_version"] = data["version"]
+            if "door" in data:
+                state_dict["door"] = data["door"]  # locks: "OPEN" / "CLOSED"
 
             try:
                 self._on_state_update(relay_id, state_dict)

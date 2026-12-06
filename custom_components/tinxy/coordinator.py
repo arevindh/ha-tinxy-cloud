@@ -67,6 +67,12 @@ class TinxyUpdateCoordinator(DataUpdateCoordinator):
         Raises:
             UpdateFailed: If the device list is unexpectedly empty.
         """
+        # State is MQTT push only. Any later refresh (async_request_refresh,
+        # update_before_add, the update_entity service) must not rebuild the
+        # defaults, or every relay drops to status=0 and shows unavailable.
+        if self.data is not None:
+            return self.data
+
         try:
             status_by_id: Dict[str, dict] = {}
 

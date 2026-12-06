@@ -52,7 +52,6 @@ async def async_setup_entry(
     """
     try:
         apidata, coordinator = hass.data[DOMAIN][entry.entry_id][0], hass.data[DOMAIN][entry.entry_id][1]
-        await coordinator.async_config_entry_first_refresh()
 
         all_devices = apidata.list_lights()
         result = coordinator.data
@@ -100,8 +99,6 @@ class TinxyLight(CoordinatorEntity, LightEntity):
         self.api: Any = apidata
 
         device_data: Dict[str, Any] = self.coordinator.data[self.idx]
-        self._data_brightness: Optional[int] = None
-        self._data_tempcolor: Optional[int] = None
 
         # Determine supported color mode based on device traits
         traits: List[str] = device_data.get("traits", [])
@@ -110,12 +107,8 @@ class TinxyLight(CoordinatorEntity, LightEntity):
             and "action.devices.traits.Brightness" in traits
         ):
             self._data_color_mode: str = ColorMode.COLOR_TEMP
-            self._data_tempcolor = device_data.get("colorTemperatureInKelvin", MAX_COLOR_TEMP_KELVIN)
         elif "action.devices.traits.Brightness" in traits:
             self._data_color_mode = ColorMode.BRIGHTNESS
-            self._data_brightness = math.floor(
-                (device_data.get("brightness", 0) / 100) * self.DEFAULT_BRIGHTNESS
-            )
         else:
             self._data_color_mode = ColorMode.ONOFF
 
@@ -254,12 +247,13 @@ class TinxyLight(CoordinatorEntity, LightEntity):
         Args:
             **kwargs: Optional attributes (brightness, color_temp_kelvin).
         """
-        brightness: Optional[int] = kwargs.get(ATTR_BRIGHTNESS, self._data_brightness)
+        brightness: Optional[int] = kwargs.get(ATTR_BRIGHTNESS)
         color_temp_kelvin: Optional[int] = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
 
-        # Convert brightness from 0-255 to 0-100 scale for API
+        # Convert brightness from 0-255 to 1-100 for the API. Only send it when
+        # the caller asked for one, otherwise a plain "on" keeps the last level.
         real_brightness: Optional[int] = (
-            math.floor((brightness / self.DEFAULT_BRIGHTNESS) * 100)
+            max(1, round(brightness * 100 / self.DEFAULT_BRIGHTNESS))
             if brightness is not None else None
         )
 
@@ -277,37 +271,18 @@ class TinxyLight(CoordinatorEntity, LightEntity):
             )
         except Exception as exc:
             LOGGER.error("Failed to turn ON Tinxy light %s: %s", self.idx, exc)
-        await self.coordinator.async_request_refresh()
-
-
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """
-        Turn the light off, optionally setting brightness and color temperature.
-
-        Args:
-            **kwargs: Optional attributes (brightness, color_temp_kelvin).
+        Turn the light off.
         """
-        brightness: Optional[int] = kwargs.get(ATTR_BRIGHTNESS, self._data_brightness)
-        color_temp_kelvin: Optional[int] = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
-
-        # Convert brightness from 0-255 to 0-100 scale for API
-        real_brightness: Optional[int] = (
-            math.floor((brightness / self.DEFAULT_BRIGHTNESS) * 100)
-            if brightness is not None else None
-        )
-
+        # No brightness here: a brightness command means "on at this level".
         try:
             await self.api.set_device_state(
                 item_id=self.coordinator.data[self.idx]["device_id"],
                 device_number=str(self.coordinator.data[self.idx]["relay_no"]),
                 state=0,
-                brightness=real_brightness,
-                color_temp=color_temp_kelvin,
             )
-            LOGGER.info(
-                "Turned OFF Tinxy light %s (brightness=%s, color_temp=%s)",
-                self.idx, real_brightness, color_temp_kelvin
-            )
+            LOGGER.info("Turned OFF Tinxy light %s", self.idx)
         except Exception as exc:
             LOGGER.error("Failed to turn OFF Tinxy light %s: %s", self.idx, exc)

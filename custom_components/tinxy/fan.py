@@ -68,7 +68,6 @@ async def async_setup_entry(
     try:
         coordinator = hass.data[DOMAIN][entry.entry_id][1]
         apidata: TinxyCloud = hass.data[DOMAIN][entry.entry_id][0]
-        await coordinator.async_config_entry_first_refresh()
 
         all_devices = apidata.list_fans()
         result = coordinator.data

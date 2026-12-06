@@ -37,7 +37,6 @@ async def async_setup_entry(
     apidata = hass.data[DOMAIN][entry.entry_id][0]
     coordinator: TinxyUpdateCoordinator = hass.data[DOMAIN][entry.entry_id][1]
 
-    await coordinator.async_config_entry_first_refresh()
 
     seen: set[str] = set()
     entities: list[SensorEntity] = []

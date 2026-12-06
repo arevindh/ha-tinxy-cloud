@@ -11,10 +11,16 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform, CONF_API_KEY
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DOMAIN, TINXY_BACKEND, CONF_MQTT_USERNAME, CONF_MQTT_PASSWORD
-from .tinxycloud import TinxyCloud, TinxyHostConfiguration, TinxyMQTTCredentials
+from .tinxycloud import (
+    TinxyCloud,
+    TinxyException,
+    TinxyHostConfiguration,
+    TinxyMQTTCredentials,
+)
 from .coordinator import TinxyUpdateCoordinator
 from .mqtt_client import TinxyMQTTClient
 
@@ -62,13 +68,19 @@ async def async_setup_entry(
     api = TinxyCloud(host_config=host_config, web_session=web_session)
     try:
         await api.sync_devices()
-        LOGGER.info("Successfully synced %d Tinxy devices.", len(api.devices))
-    except Exception as exc:
-        LOGGER.error("Failed to sync Tinxy devices: %s", exc)
-        return False
+    except TinxyException as exc:
+        # Usually the cloud or the network is not up yet (e.g. HA booting after a
+        # power cut). NotReady makes HA retry with backoff instead of giving up.
+        raise ConfigEntryNotReady(f"Failed to sync Tinxy devices: {exc}") from exc
+    LOGGER.info("Successfully synced %d Tinxy devices.", len(api.devices))
 
     # Create coordinator (MQTT push-driven; performs one REST fetch on first_refresh)
     coordinator = TinxyUpdateCoordinator(hass, api)
+
+    # Build initial state once, here. Each platform calling first_refresh re-ran
+    # _async_update_data, which reset every relay to status=0 and wiped retained
+    # MQTT /info state that had already arrived, leaving all devices "unavailable".
+    await coordinator.async_config_entry_first_refresh()
 
     # Collect unique physical device IDs (strip the "-relay_no" suffix)
     unique_device_ids: list[str] = list(
@@ -113,8 +125,12 @@ async def async_setup_entry(
     # Give the REST client a reference so set_device_state() uses MQTT
     api.mqtt_client = mqtt_client
 
-    # Start MQTT connection in the background
-    await mqtt_client.async_start(unique_device_ids)
+    # Start MQTT connection in the background. Fetches credentials first when
+    # none are cached, which needs the cloud.
+    try:
+        await mqtt_client.async_start(unique_device_ids)
+    except TinxyException as exc:
+        raise ConfigEntryNotReady(f"Failed to fetch Tinxy MQTT credentials: {exc}") from exc
     LOGGER.info(
         "Tinxy MQTT client started for %d physical devices.", len(unique_device_ids)
     )
